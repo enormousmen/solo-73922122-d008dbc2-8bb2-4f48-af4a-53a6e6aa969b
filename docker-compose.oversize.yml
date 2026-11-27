@@ -1,0 +1,13 @@
+# 隔离复现“数据包超限被丢”：
+# 中继从一开始就只允许 600 字节报文，发送端首发的 1200 字节档数据包
+# （32B 头 + 1168B 载荷）会被中继以 oversize 静默丢弃两次，随后发送端降档成功。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.oversize.yml up --build
+services:
+  relay:
+    environment:
+      RELAY_MAX_PAYLOAD: "600"
+      RELAY_DOWNGRADE_AFTER: "-1"
+      RELAY_MAX_PAYLOAD_AFTER: "600"
+      RELAY_DROP_ACK_SEQ: "-1"
+      RELAY_DELAY_ACK_SEQ: "-1"

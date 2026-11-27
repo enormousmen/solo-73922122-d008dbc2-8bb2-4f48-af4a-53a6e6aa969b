@@ -1,0 +1,18 @@
+# 复现“首次超时后才收到的迟到原次回执”：
+# 中继把 seq=0 的第一份 ACK 延迟 700ms 再转发（不丢）。
+# 发送端 0.5s 首次超时并重发，重发的即时 ACK 推进传输；700ms 时被延迟的
+# 原次 ACK 才到，诊断中标记为 stale_late（迟到的原次回执）。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.lateack.yml up --build
+services:
+  relay:
+    environment:
+      RELAY_MAX_PAYLOAD: "1200"
+      RELAY_DOWNGRADE_AFTER: "-1"
+      RELAY_DROP_ACK_SEQ: "-1"
+      RELAY_DELAY_ACK_SEQ: "0"
+      RELAY_DELAY_ACK_MS: "700"
+  api:
+    environment:
+      SEND_TIMEOUT_SEC: "0.5"
+      LATE_ACK_DRAIN_SEC: "2"

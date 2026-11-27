@@ -5,17 +5,28 @@
   - 同一段连续两次等不到确认 -> 降到 600 字节，只把尚未确认的部分重新分段；
   - 600 字节档下同一段连续两次超时 -> 传输失败；
   - 停等式：一次只发一段，收到覆盖该段的确认才推进。
+
+诊断（可选，见 app/diagnostics.py）只做内存记录：
+  - 不改变任何重发/降档规则；
+  - 诊断对象异常会被 SafeDiagnostics 吞掉，诊断暂不可用时传输照旧；
+  - 不进 UDP 报文，报文长度与协议完全不变。
 """
+import os
 import socket
 import threading
+import time
 import uuid
 
+from .diagnostics import NullDiagnostics, SafeDiagnostics
 from .intervals import IntervalSet
 from .protocol import HDR_DATA, MAX_DATAGRAM, pack_data, unpack_ack
 
 LARGE_LIMIT = 1200  # 初始 UDP 载荷上限（字节）
 SMALL_LIMIT = 600   # 降档后的 UDP 载荷上限（字节）
 MAX_TIMEOUTS = 2    # 同一段连续超时次数阈值
+# 传完后额外等多久，专门收“首次超时后迟到的原次回执”用于诊断；
+# 只记录、不改变传输结果。诊断关闭时不等待。
+LATE_ACK_DRAIN_SEC = float(os.environ.get("LATE_ACK_DRAIN_SEC", "1.0"))
 
 
 class TransferState:
@@ -69,8 +80,25 @@ def _plan_segments(unacked_ranges, chunk_size: int, next_seq: int):
     return segments, seq
 
 
-def run_transfer(state: TransferState, data: bytes, relay_addr, timeout_s: float):
-    """阻塞式传输循环，在后台线程中运行；结果写回 state。"""
+def _as_safe_diag(diag):
+    if diag is None:
+        return SafeDiagnostics(NullDiagnostics())
+    if isinstance(diag, SafeDiagnostics):
+        return diag
+    return SafeDiagnostics(diag)
+
+
+def run_transfer(state: TransferState, data: bytes, relay_addr, timeout_s: float,
+                 diag=None, late_drain_sec: float | None = None):
+    """阻塞式传输循环，在后台线程中运行；结果写回 state。
+
+    ``diag`` 为可选的 TileDiagnostics（或任何带同名钩子的对象）。钩子异常
+    不会影响传输本身。``late_drain_sec`` 是传完后额外收集迟到回执的时间，
+    仅用于诊断；传输出败路径不等待。
+    """
+    diag = _as_safe_diag(diag)
+    if late_drain_sec is None:
+        late_drain_sec = LATE_ACK_DRAIN_SEC
     total = len(data)
     tile_uuid = uuid.UUID(state.tile_id)
     acked = IntervalSet()
@@ -92,14 +120,19 @@ def run_transfer(state: TransferState, data: bytes, relay_addr, timeout_s: float
                 idx += 1
                 consecutive_timeouts = 0
                 continue
-            sock.send(pack_data(tile_uuid, off, total, seq, data[off:off + ln]))
+            datagram = pack_data(tile_uuid, off, total, seq, data[off:off + ln])
+            sock.send(datagram)
             state.incr("datagrams_sent")
+            attempt_no = diag.attempt_sent(
+                seq=seq, offset=off, length=ln, tier_limit=limit,
+                datagram_size=len(datagram), total=total)
             while True:
                 try:
                     datagram = sock.recv(MAX_DATAGRAM)
                 except socket.timeout:
                     state.incr("timeouts")
                     consecutive_timeouts += 1
+                    diag.attempt_timeout(attempt_no)
                     if consecutive_timeouts >= MAX_TIMEOUTS:
                         if limit > SMALL_LIMIT:
                             # 降档：只把尚未确认的部分按小档重新分段
@@ -121,15 +154,42 @@ def run_transfer(state: TransferState, data: bytes, relay_addr, timeout_s: float
                 parsed = unpack_ack(datagram)
                 if parsed is None:
                     continue
-                ack_tid, ack_off, ack_len, _ack_seq = parsed
+                ack_tid, ack_off, ack_len, ack_seq = parsed
                 if ack_tid != tile_uuid:
                     continue
                 acked.add(ack_off, ack_off + ack_len)
-                if acked.covers(off, off + ln):
+                covers_current = acked.covers(off, off + ln)
+                # 回执按实际发包归属：记到当前实际在等的 attempt 上；
+                # 若原次 attempt 已超时，记录里会额外打 late 标记。
+                diag.ack_received(
+                    attempt_no=attempt_no, seq=ack_seq, offset=ack_off,
+                    length=ack_len, covers_current=covers_current,
+                    current_seq=seq)
+                if covers_current:
                     idx += 1
                     consecutive_timeouts = 0
                     break
                 # 否则是迟到/重复的 ACK，继续等当前段的确认
         state.mark(status="done")
+        # 传输已完成：额外收集一小段时间迟到的原次回执，仅写诊断、不改状态。
+        if late_drain_sec > 0 and getattr(diag, "enabled", False):
+            deadline = time.monotonic() + late_drain_sec
+            sock.settimeout(0.1)
+            while time.monotonic() < deadline:
+                try:
+                    late_dg = sock.recv(MAX_DATAGRAM)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                late_parsed = unpack_ack(late_dg)
+                if late_parsed is None:
+                    continue
+                lt_tid, lt_off, lt_len, lt_seq = late_parsed
+                if lt_tid != tile_uuid:
+                    continue
+                diag.ack_received(
+                    attempt_no=None, seq=lt_seq, offset=lt_off,
+                    length=lt_len, covers_current=False, current_seq=None)
     finally:
         sock.close()

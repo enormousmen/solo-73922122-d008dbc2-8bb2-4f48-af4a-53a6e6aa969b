@@ -3,6 +3,15 @@ name: tile-transfer
 # 三进程拓扑：api --UDP--> relay --UDP--> receiver
 # relay 默认配置：转发 3 个数据包后把上限从 1200 降到 600 字节（模拟隧道降档），
 # 并丢弃 seq=9 的一份确认（演示重传与重叠去重）。
+#
+# 诊断：上传时带 ?diagnostics=1（默认即开启），GET /tiles/{id}/diagnosis
+# 可查首次超时的字节范围与中继逐包处理记录。api 经 RELAY_DIAG_URL 拉中继记录。
+#
+# 两类丢包的隔离复现：
+#   docker compose -f docker-compose.yml -f docker-compose.oversize.yml up --build
+#   docker compose -f docker-compose.yml -f docker-compose.ackdrop.yml  up --build
+# 迟到回执：
+#   docker compose -f docker-compose.yml -f docker-compose.lateack.yml  up --build
 
 services:
   receiver:
@@ -10,6 +19,11 @@ services:
     command: ["uvicorn", "app.receiver_main:app", "--host", "0.0.0.0", "--port", "9001"]
     environment:
       UDP_PORT: "9000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9001/health', timeout=3).status==200 else 1)"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
     networks: [tilenet]
 
   relay:
@@ -23,9 +37,16 @@ services:
       RELAY_DOWNGRADE_AFTER: "3"       # 转发 3 个数据包后降档
       RELAY_MAX_PAYLOAD_AFTER: "600"   # 降档后的上限
       RELAY_DROP_ACK_SEQ: "9"          # 丢弃 seq=9 的一份确认（<0 关闭）
+      RELAY_DELAY_ACK_SEQ: "-1"        # 延迟指定 seq 的一份确认（<0 关闭）
+      RELAY_DELAY_ACK_MS: "700"
       RELAY_STATS_PORT: "9100"
     ports:
-      - "9100:9100"                    # 中继统计
+      - "9100:9100"                    # 中继统计与逐包诊断 /stats /diagnostics
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9100/health', timeout=3).status==200 else 1)"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
     depends_on:
       - receiver
     networks: [tilenet]
@@ -36,10 +57,17 @@ services:
     environment:
       RELAY_HOST: relay
       RELAY_PORT: "9999"
+      RELAY_DIAG_URL: http://relay:9100
       RECEIVER_URL: http://receiver:9001
       SEND_TIMEOUT_SEC: "0.5"
+      LATE_ACK_DRAIN_SEC: "2"          # 传完后额外收集迟到原次回执的时间（仅诊断）
     ports:
-      - "8000:8000"                    # 图块传输 API
+      - "8000:8000"                    # 图块传输 API 与诊断查询
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
     depends_on:
       - relay
       - receiver

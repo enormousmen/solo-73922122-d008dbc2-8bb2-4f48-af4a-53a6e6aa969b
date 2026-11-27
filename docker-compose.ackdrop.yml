@@ -1,0 +1,13 @@
+# 隔离复现“确认包被丢”：
+# 中继全程 1200 上限、不降档，只丢弃 seq=0 的第一份 ACK（仅一次）。
+# 首发数据包正常转发、接收端正常回 ACK，但该 ACK 被中继丢弃 -> 首次超时；
+# 同段重发后第二份 ACK 正常转发 -> 重发成功，原次超时记录仍可查。
+# 用法：
+#   docker compose -f docker-compose.yml -f docker-compose.ackdrop.yml up --build
+services:
+  relay:
+    environment:
+      RELAY_MAX_PAYLOAD: "1200"
+      RELAY_DOWNGRADE_AFTER: "-1"
+      RELAY_DROP_ACK_SEQ: "0"
+      RELAY_DELAY_ACK_SEQ: "-1"
